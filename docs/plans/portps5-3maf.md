@@ -20,10 +20,61 @@ Deterministic `driver_lavapipe`: red lavapipe run == real driver regression.
 ## Acceptance Criteria (bean's)
 
 - [x] Crash dumps captured from CI (PR #100 landed the diagnostics)
-- [ ] Root cause identified and documented
-- [ ] Fix in place, with a test that fails without it
-- [ ] `ctest --preset lavapipe` passes locally on lavapipe, including under
+- [x] Root cause identified and documented
+- [x] Fix in place, with a test that fails without it
+- [x] `ctest --preset lavapipe` passes locally on lavapipe, including under
       repeated parallel runs
+
+## Root cause
+
+`Recorder::Sync()` (and `FinishUpTo`/`Reap`) **popped the front of `inFlight`
+before calling `finish()`**, and `finish` took the batch `std::unique_ptr`
+**by value**. Any throw inside `finish` — a failed fence wait (whose
+`vkDeviceWaitIdle` recovery also failed, or the device reports lost), or a
+completion whose store throws — propagated with the only owner of the Batch
+being `finish`'s local `unique_ptr`:
+
+- unwinding destroyed the Batch: its command buffer, fence and completion
+  captures died **while the GPU may still reference them**;
+- the fence went back through `release()`'s recycle path (or was destroyed)
+  while still pending, so the next `Sync` waited on a recycled/foreign fence;
+- `~Recorder`'s "Sync completed every batch" premise no longer held.
+
+On Windows + lavapipe the recycled-fence window is wide (lavapipe worker
+threads complete lazily), which matches the flake's signature: crash after
+`[ RUN ]` on different test bodies, never the same test twice.
+
+Upstream AnyPS5 hit the same class of bug (e424b6b, PR #5 Recorder) — the
+same pop-then-finish shape.
+
+## Fix
+
+`Recorder.cpp` / `Recorder.hpp`:
+
+1. `finish` takes `std::unique_ptr<Batch>&` + `bool& retired`: the caller
+   (`inFlight`) keeps ownership; the caller pops only a **retired** front.
+2. The fence-failure path no longer throws inline: it releases the objects,
+   remembers the result, runs the completions, advances the serial, and
+   raises the error **at finish's last statement** — no bookkeeping is lost
+   to the throw.
+3. **Null-handle guard** at `finish`'s entry: every in-flight batch is
+   submitted with both Vulkan handles non-null (`startBatch` fills both or
+   throws), so both-null can only mean "already retired by a finish whose
+   throw escaped the pop" — mark it retired and return, instead of waiting a
+   recycled or null fence (lavapipe dereferences the null fence and crashes).
+4. `Sync`/`FinishUpTo`/`Reap` republish the pending-write snapshot **after**
+   popping: `publishPendingWrites` merges `open + inFlight + finishing`, and
+   `~Finishing`'s republish still counts a batch that has not been popped
+   yet (the old pop-first order hid this).
+
+Regression test: `RecorderTest.SyncKeepsAnInFlightBatchWhoseFinishThrows`
+(`RecorderTests.cpp`) — `vkWaitForFences` fault-injected through the existing
+`FaultInjectingDeviceProc` pattern fails once; the test pins that the batch
+stays in flight, the deferred throw propagates, the completion ran exactly
+once, `CompletedSerial` advanced, the next `Sync` drops the front via the
+guard, and the recorder still works. **Verified falsifying:** rebuilt against
+unfixed `origin/main` — fails; restored — passes; 4x `ctest -L lavapipe -j8`
+(57 tests) green, 10x targeted repeat green.
 
 ## Investigation state (from the bean)
 
@@ -102,26 +153,25 @@ for i in $(seq 1 20); do VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
 
 ### Next steps (this bean)
 
-1. Static audit of the teardown/unlock paths the CI lead suspects:
-   - `RecorderTestSupport.hpp` `VulkanTestDevice::release()` — device/pool/
-     instance teardown order vs `Recorder`'s deferred batches and the
-     timeline waiters (fixture destroys Recorder before the device; check
-     `syncThroughUnlocked`, where `~Recorder` waits on `unlockedWaiters`
-     while waiters hold copied handles).
-   - `Recorder::finish`/`release` spare-pool fencing vs lavapipe worker
-     threads (Windows: `SDL_UnloadObject` of vulkan-1.dll while lavapipe
-     threads alive — the CrashReporter comment's hypothesis).
-   - `HostImport` eviction racing a completion's guest-memory store.
-2. Decide PR scope. Candidate shape if no repro lands: hardening fix with
-   a deterministic regression test (forced interleaving via the existing
-   fault-injection deviceProc pattern) + documented lead + native repro
-   harness note. Bean criterion 1 (CI dumps) is already checked via PR #100.
-3. If a root cause lands: fix + falsified test + repeated-parallel
-   `ctest --preset lavapipe` verification (Windows leg = CI).
+1. ~~Static audit~~ — done: the audit found the pop-before-finish orphan
+   (root cause above), not a teardown-order race. The fixture-teardown and
+   `SDL_UnloadObject` leads are not needed to explain the crash signature.
+2. ~~Decide PR scope~~ — hardening fix + falsifying regression test + docs,
+   one PR. Bean criterion 1 was already checked via PR #100.
+3. Remaining: update the bean body (checkboxes + Summary of Changes),
+   `beans archive`, commit, push branch, open PR.
 
-## Summary of Changes (fill at PR time)
+## Summary of Changes
 
 - `core/libs/prx/libkernel/Pthread/include/FutexCore.hpp`: include
   `<chrono>`/`<thread>`; `Deadline` shared across platform branches with
   out-of-line member bodies (aec372a).
-- TBD: the 3maf fix itself.
+- `core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp`,
+  `Graphics/include/Recorder.hpp`: finish-by-reference + `retired`
+  out-param, deferred fence-failure throw (last statement), null-handle
+  re-entry guard, post-pop snapshot republish in `Sync`/`FinishUpTo`/`Reap`.
+- `core/libs/prx/libSceAgcDriver/tests/RecorderTests.cpp`:
+  `FailingWaitForFences` fault injection +
+  `RecorderTest.SyncKeepsAnInFlightBatchWhoseFinishThrows` (falsified
+  against unfixed main).
+- `docs/QUEUE.md`, `docs/plans/portps5-3maf.md`: queue + this plan.
