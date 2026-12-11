@@ -5,14 +5,14 @@
 > pick up in `docs/plans/`. Beans are the source of truth; this file is the
 > prioritized, session-ordered queue on top of them.
 
-Last updated: 2026-10-02 (session: first-PRs run)
+Last updated: 2026-12-11 (session: Q1 landed via desktop-worker review; PR open)
 Branch: see `.pi/current-work` when set.
 
 ## Queue
 
 | # | Bean | Title | Priority | PR policy | Status |
 |---|------|-------|----------|-----------|--------|
-| Q1 | `portps5-3maf` | CI: agc_recorder_tests segfault on lavapipe | critical | **OPEN 1 PR NOW** | 🔨 in progress |
+| Q1 | `portps5-3maf` | CI: agc_recorder_tests segfault on lavapipe | critical | **OPEN 1 PR NOW** | 🔽 PR open |
 | Q2 | `portps5-w1re` | M1: wire runtime telemetry call sites | high | ready, open after Q1 merges | ⬜ next |
 | Q3 | `portps5-c06p` | M1: wire typed Config at startup | high | ready, open after Q2 | ⬜ |
 | Q4 | `portps5-tiod` | M1: wire Recorder+HostImport into SubmitDcb | high | ready, unblocks M3 split | ⬜ |
