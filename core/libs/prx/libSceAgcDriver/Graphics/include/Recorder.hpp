@@ -368,7 +368,13 @@ private:
     };
     using WriteRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end);
-    void finish(std::unique_ptr<Batch> batch, bool wait);
+    // Finishes a batch: waits its fence (when `wait`), runs the completions, releases the Vulkan
+    // objects and advances the serial. `retired` reports whether the objects are released, and the
+    // caller pops a retired front. A fence failure that survives idle recovery is thrown at the
+    // very END of finish, after retirement, so an unwinding throw costs the caller nothing but the
+    // pop; the null-handle guard at finish's entry then retires the orphan front on re-entry
+    // instead of waiting a recycled fence (bean portps5-3maf).
+    void finish(std::unique_ptr<Batch>& batch, bool wait, bool& retired);
     void release(Batch& batch) noexcept;
     static bool overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end);
     void publishPendingWrites() const;

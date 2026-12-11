@@ -613,20 +613,46 @@ void Recorder::WaitSerial(std::uint64_t serial) {
 
 void Recorder::FinishUpTo(std::uint64_t serial) {
     const Scope scope(*this);
+    // finish() retires a batch while it is still in inFlight (the pop is the caller's), so
+    // ~Finishing's republish still counts the batch. Republish after the pops so the finished
+    // batch's writes actually leave the snapshot (bean portps5-3maf).
+    bool popped = false;
     while (!inFlight.empty() && inFlight.front()->serial <= serial) {
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
-        finish(std::move(batch), true);
+        bool retired = false;
+        finish(inFlight.front(), true, retired);
+        if (retired) {
+            inFlight.pop_front();
+            popped = true;
+        }
     }
+    if (popped) publishPendingWrites();
 }
 
 void Recorder::Sync() {
     const Scope scope(*this);
     Submit();
+    // Drain front-to-back. The old loop moved the front out and popped it BEFORE finish(), so a
+    // throw inside finish (a failed fence wait whose vkDeviceWaitIdle recovery failed, or a
+    // completion label store throwing CheckRange on an unmapped guest address) propagated with the
+    // batch owned only by finish's local unique_ptr: unwinding destroyed the Batch -- its command
+    // buffer, fence and completion captures died while the GPU may still reference them, the
+    // next Sync waited on a recycled fence, and ~Recorder's "Sync completed every batch" premise
+    // no longer held (bean portps5-3maf; AnyPS5 e424b6b hit the same class of crash in the PR #5
+    // Recorder). The batch now stays in inFlight across the throw: finish takes it by reference
+    // and only retires it (moves its objects out, resets the unique_ptr contents) at its very
+    // end, so the front is either retired (pop) or intact (stays), never both.
     while (!inFlight.empty()) {
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
-        finish(std::move(batch), true);
+        // finish() marks the batch retired when its Vulkan objects are released (before its last
+        // throw points); a throw before that leaves the intact batch at the front for the next
+        // Sync (or ~Recorder) to finish. Either way the front is never orphaned or double-waited.
+        bool retired = false;
+        finish(inFlight.front(), true, retired);
+        if (retired) {
+            inFlight.pop_front();
+            // finish() retired the batch while it was still in inFlight, so ~Finishing's republish
+            // still counted it; republish now that the front is gone (bean portps5-3maf).
+            publishPendingWrites();
+        }
     }
 }
 
@@ -702,17 +728,41 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end) {
 bool Recorder::Reap() {
     const Scope scope(*this);
     const auto status = context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus");
+    bool popped = false;
     while (!inFlight.empty()) {
-        if (status(context.device, inFlight.front()->fence) != VK_SUCCESS) break;
-        auto batch = std::move(inFlight.front());
-        inFlight.pop_front();
-        finish(std::move(batch), false);
+        // A retired orphan (a prior finish whose throw escaped its pop) has no fence left to poll:
+        // vkGetFenceStatus on a null handle is invalid use and can crash the driver. Pass it
+        // straight to finish's entry guard, which retires it (the error already surfaced at the
+        // throwing call) so the drain completes here (bean portps5-3maf).
+        if (inFlight.front()->fence != VK_NULL_HANDLE && status(context.device, inFlight.front()->fence) != VK_SUCCESS) break;
+        bool retired = false;
+        finish(inFlight.front(), false, retired);
+        if (retired) {
+            inFlight.pop_front();
+            popped = true;
+        }
     }
+    // See FinishUpTo: the pops must be republished for the snapshot to drop the finished writes.
+    if (popped) publishPendingWrites();
     return inFlight.empty();
 }
 
-void Recorder::finish(std::unique_ptr<Batch> batch, bool wait) {
-    // The batch's writes stay published until its completions ran, on every exit path.
+void Recorder::finish(std::unique_ptr<Batch>& batch, bool wait, bool& retired) {
+    retired = false;
+    // Takes the batch by reference: the caller (inFlight) keeps ownership, and a throw inside
+    // finish() must leave the front in a state the next Sync (or ~Recorder) can still finish --
+    // never an orphan destroyed by unwinding, never a retired-but-unpopped batch waited on again
+    // (bean portps5-3maf). `retired` tells the caller whether the batch's Vulkan objects were
+    // released: the caller pops a retired front and keeps an intact one.
+    // Idempotence: a finish whose deferred error throw escaped the caller's pop (fence failure,
+    // raised below after retirement) left a RETIRED batch at the front of inFlight. Every
+    // in-flight batch is submitted with both handles non-null (startBatch fills both or throws),
+    // so null handles can only mean "already retired": mark the pop and stop instead of waiting
+    // on a null fence -- which lavapipe dereferences and crashes on.
+    if (batch->commands == VK_NULL_HANDLE && batch->fence == VK_NULL_HANDLE) {
+        retired = true;
+        return;
+    }
     struct Finishing {
         Recorder& recorder;
         const Batch* batch;
@@ -730,6 +780,10 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait) {
         }
     } finishingScope{*this, batch.get()};
     finishing.push_back(batch.get());
+    // A failed fence wait is raised at the very END of finish, after retirement: release moves the
+    // objects out first so the deferred throw cannot strand them, and the entry guard above makes
+    // the retired-but-unpopped front cheap to drop on the next entry.
+    VkResult fenceFailure = VK_SUCCESS;
     if (wait) {
         const auto waitFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
         auto result = waitFences(context.device, 1, &batch->fence, VK_TRUE, WaitSliceNs);
@@ -741,8 +795,11 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait) {
             Check(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device), "vkDeviceWaitIdle after recorder fence failure");
         }
         if (result != VK_SUCCESS) {
+            // The wait failed even after the idle recovery (or the device reports lost). The batch
+            // is retired here; the error surfaces after the completions ran and the serial moved,
+            // so no bookkeeping is lost to the throw.
             release(*batch);
-            Check(result, "vkWaitForFences recorder");
+            fenceFailure = result;
         }
     }
     {
@@ -776,10 +833,14 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait) {
     batch->labelDwords.clear();
     const auto serial = batch->serial;
     release(*batch);
+    retired = true;  // released above (fence failure) or now; nothing after this point strands objects
     // Batches finish front to back, so the serial only grows.
     auto seen = completedSerial.load(std::memory_order_relaxed);
     while (serial > seen && !completedSerial.compare_exchange_weak(seen, serial, std::memory_order_acq_rel)) {
     }
+    // The last statement: every bookkeeping step above completed, so the throw (when the fence
+    // wait failed) costs the caller nothing but the pop, which the entry guard then finishes.
+    if (fenceFailure != VK_SUCCESS) Check(fenceFailure, "vkWaitForFences recorder");
 }
 
 void Recorder::release(Batch& batch) noexcept {

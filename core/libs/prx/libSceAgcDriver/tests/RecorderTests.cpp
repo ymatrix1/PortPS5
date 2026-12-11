@@ -20,6 +20,7 @@ PFN_vkGetDeviceProcAddr realDeviceProc = nullptr;
 std::atomic<bool> failQueueSubmit{false};
 PFN_vkCmdPipelineBarrier realPipelineBarrier = nullptr;
 std::atomic<int> hostStageBarriers{0};
+PFN_vkWaitForFences realWaitForFences = nullptr;
 
 // Forwards to the real barrier, counting those that make device writes visible to the HOST stage.
 VKAPI_ATTR void VKAPI_CALL CountingPipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags source, VkPipelineStageFlags destination, VkDependencyFlags flags, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
@@ -31,11 +32,25 @@ VKAPI_ATTR VkResult VKAPI_CALL FailingQueueSubmit(VkQueue, std::uint32_t, const 
     return VK_ERROR_DEVICE_LOST;
 }
 
+// failFences makes vkWaitForFences report a generic failure once (disarming first), so Sync's
+// finish() throws between the fence wait and the batch's retirement (bean portps5-3maf). The batch
+// has really completed on the GPU (the wait is only faked), so the next finish is safe.
+std::atomic<bool> failFences{false};
+
+VKAPI_ATTR VkResult VKAPI_CALL FailingWaitForFences(VkDevice device, std::uint32_t fenceCount, const VkFence* fences, VkBool32 waitAll, std::uint64_t timeout) {
+    if (failFences.exchange(false)) return VK_ERROR_OUT_OF_DATE_KHR;
+    return realWaitForFences(device, fenceCount, fences, waitAll, timeout);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FaultInjectingDeviceProc(VkDevice device, const char* name) {
     if (failQueueSubmit.load() && std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&FailingQueueSubmit);
     if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
         realPipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(realDeviceProc(device, name));
         return reinterpret_cast<PFN_vkVoidFunction>(&CountingPipelineBarrier);
+    }
+    if (failFences.load() && std::strcmp(name, "vkWaitForFences") == 0) {
+        realWaitForFences = reinterpret_cast<PFN_vkWaitForFences>(realDeviceProc(device, name));
+        return reinterpret_cast<PFN_vkVoidFunction>(&FailingWaitForFences);
     }
     return realDeviceProc(device, name);
 }
@@ -445,6 +460,82 @@ TEST_F(RecorderTest, SubmitMakesDeviceWritesVisibleToTheHost) {
     local.Submit();
     EXPECT_EQ(hostStageBarriers.load(), 2);
     local.Sync();
+}
+
+// Review finding (bean portps5-3maf audit): Sync moved a batch out of inFlight BEFORE finish(), so a
+// throw inside finish (a failing fence wait, or a completion whose store fails) orphaned the batch:
+// its command buffer, fence and completion captures died while the GPU may still reference them, and
+// ~Recorder then recycled a fence the GPU had not signaled. Invariant: a batch whose finish throws
+// STAYS in flight; Sync rethrows; the throw is raised at finish's LAST statement, after the batch
+// was released, so the next Sync drops the retired front through finish's null-handle guard instead
+// of waiting a recycled (or null) fence, the completion ran exactly once, and the recorder works.
+// Without the fix the pop-before-finish version orphans the Batch with the unwinding unique_ptr;
+// the intermediate pop-after-finish-but-throw-early version re-enters finish with a null fence,
+// which lavapipe dereferences. FailingCompletionDoesNotBlockOthersOrLeakLabelCount pins the same
+// throw site from the other side.
+TEST_F(RecorderTest, SyncKeepsAnInFlightBatchWhoseFinishThrows) {
+    auto counting = device.GetContext();
+    realDeviceProc = counting.deviceProc;
+    counting.deviceProc = &FaultInjectingDeviceProc;
+    Recorder::Options options;
+    options.timelineSemaphores = device.Timeline();
+    options.tracker = &tracker;
+    Recorder local(counting, options);
+    int completionRuns = 0;
+    local.OnComplete([&] { ++completionRuns; });
+    local.Commands();
+    local.NotePendingWrite(0x400000, 16);
+    local.Submit();
+    ASSERT_EQ(local.Submissions(), 1u);
+    failFences = true;  // the batch's fence wait in finish() fails once
+    EXPECT_ANY_THROW(local.Sync()) << "the fence-wait failure surfaces from finish";
+    EXPECT_FALSE(local.Idle()) << "the failed batch must stay in flight, not die with a unique_ptr";
+    EXPECT_EQ(local.Submissions(), 1u) << "no resubmission: the batch is retired, not re-recorded";
+    local.Sync();  // the guard retires the orphan front: the wait already failed and the objects are gone
+    EXPECT_TRUE(local.Idle());
+    EXPECT_EQ(local.CompletedSerial(), 1u);
+    EXPECT_EQ(completionRuns, 1) << "the completion ran exactly once, in the failed finish before its deferred throw";
+    // The recorder still works afterwards (the batch's objects were released cleanly).
+    local.Commands();
+    EXPECT_EQ(local.SubmitAndEpoch(), 2u);
+    local.Sync();
+    EXPECT_TRUE(local.Idle());
+}
+
+// Companion to the test above (bean portps5-3maf): the drain that first reaches a retired-but-unpopped
+// front may be Reap, not Sync. Reap must not poll vkGetFenceStatus with the retired batch's null fence
+// (invalid use; lavapipe dereferences it) but pass the orphan to finish's entry guard and complete the
+// drain; a later Sync then drains the next batch normally. Against unfixed main the first Sync's throw
+// destroys the batch with the unwinding unique_ptr, its completion never runs, and the completion-count
+// assertion below fails.
+TEST_F(RecorderTest, ReapDrainsTheRetiredOrphanLeftByAThrowingSync) {
+    auto counting = device.GetContext();
+    realDeviceProc = counting.deviceProc;
+    counting.deviceProc = &FaultInjectingDeviceProc;
+    Recorder::Options options;
+    options.timelineSemaphores = device.Timeline();
+    options.tracker = &tracker;
+    Recorder local(counting, options);
+    int completionRuns = 0;
+    local.OnComplete([&] { ++completionRuns; });
+    local.Commands();
+    local.NotePendingWrite(0x400000, 16);
+    local.Submit();
+    ASSERT_EQ(local.Submissions(), 1u);
+    failFences = true;  // the batch's fence wait in finish() fails once
+    EXPECT_ANY_THROW(local.Sync()) << "the fence-wait failure surfaces from finish";
+    EXPECT_FALSE(local.Idle()) << "the failed batch must stay in flight";
+    EXPECT_TRUE(local.Reap()) << "Reap drains the retired orphan through finish's guard without polling a null fence";
+    EXPECT_TRUE(local.Idle());
+    EXPECT_EQ(local.CompletedSerial(), 1u);
+    EXPECT_EQ(completionRuns, 1) << "the completion ran exactly once, in the failed finish before its deferred throw";
+    // A normal batch after the orphan drains through Sync as usual.
+    local.Commands();
+    EXPECT_EQ(local.SubmitAndEpoch(), 2u);
+    local.Sync();
+    EXPECT_TRUE(local.Idle());
+    EXPECT_EQ(local.CompletedSerial(), 2u);
+    EXPECT_EQ(completionRuns, 1) << "the completion belongs to batch 1 only; batch 2 has none";
 }
 
 // Invariant (concurrency): many threads noting writes, submitting and syncing through the flush hook

@@ -18,6 +18,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+// The header uses std::chrono arithmetic and std::this_thread in the non-Windows
+// branch but never included them; the MinGW build only compiled because
+// libkernel's <windows.h>-adjacent headers leaked them transitively. Include
+// what you use (the Linux build hits it first; bean portps5-3maf).
+#include <chrono>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -29,6 +35,31 @@ namespace FutexCore {
 inline constexpr std::uint64_t kInfinite = 0xFFFFFFFFFFFFFFFFULL;
 // Max compact guest tid is 2^24-1; tids live in [1, 2^24).
 inline constexpr std::uint32_t kMaxTid = 0xFFFFFFu;
+
+// Timeout deadline representation supporting monotonic or realtime clocks.
+// Shared by both platform branches. Its member bodies call the branch's
+// NowNanos/RealtimeNanos, defined after this point in each branch below; a
+// member function body may reference namespace functions declared later.
+// For realtime deadlines, targetNanos is the absolute Unix-epoch wall time in nanoseconds;
+// re-evaluating RealtimeNanos() >= targetNanos during wait slices ensures that forward
+// or backward wall-clock adjustments (e.g. NTP or manual adjustments) are properly honored.
+struct Deadline {
+    std::uint64_t targetNanos{kInfinite};
+    bool isRealtime{false};
+
+    constexpr Deadline() noexcept = default;
+    constexpr Deadline(std::uint64_t nanos) noexcept : targetNanos(nanos), isRealtime(false) {}
+    constexpr Deadline(std::uint64_t nanos, bool realtime) noexcept
+        : targetNanos(nanos), isRealtime(realtime && nanos != kInfinite) {}
+
+    constexpr operator std::uint64_t() const noexcept { return targetNanos; }
+
+    // Out-of-line below: GCC parses member bodies eagerly (no two-phase lookup),
+    // so bodies defined here -- before either branch's clock functions exist --
+    // fail to compile.
+    bool IsExpired() const noexcept;
+    std::uint64_t RemainingNanos() const noexcept;
+};
 
 #ifdef _WIN32
 // Why QPC: QueryPerformanceCounter is the only monotonic nanosecond source
@@ -54,35 +85,6 @@ inline std::uint64_t RealtimeNanos() noexcept {
     t -= 116444736000000000ULL;  // 1601 -> 1970 in 100ns units.
     return t * 100ULL;
 }
-
-// Timeout deadline representation supporting monotonic or realtime clocks.
-// For realtime deadlines, targetNanos is the absolute Unix-epoch wall time in nanoseconds;
-// re-evaluating RealtimeNanos() >= targetNanos during wait slices ensures that forward
-// or backward wall-clock adjustments (e.g. NTP or manual adjustments) are properly honored.
-struct Deadline {
-    std::uint64_t targetNanos{kInfinite};
-    bool isRealtime{false};
-
-    constexpr Deadline() noexcept = default;
-    constexpr Deadline(std::uint64_t nanos) noexcept : targetNanos(nanos), isRealtime(false) {}
-    constexpr Deadline(std::uint64_t nanos, bool realtime) noexcept
-        : targetNanos(nanos), isRealtime(realtime && nanos != kInfinite) {}
-
-    constexpr operator std::uint64_t() const noexcept { return targetNanos; }
-
-    bool IsExpired() const noexcept {
-        if (targetNanos == kInfinite)
-            return false;
-        return isRealtime ? (RealtimeNanos() >= targetNanos) : (NowNanos() >= targetNanos);
-    }
-
-    std::uint64_t RemainingNanos() const noexcept {
-        if (targetNanos == kInfinite)
-            return kInfinite;
-        const std::uint64_t cur = isRealtime ? RealtimeNanos() : NowNanos();
-        return (cur >= targetNanos) ? 0 : (targetNanos - cur);
-    }
-};
 
 // Convert an absolute KernelTimespec (tv_sec/tv_nsec) to a Deadline.
 // When monotonic, targetNanos is monotonic boot nanoseconds;
@@ -118,7 +120,7 @@ inline bool WaitOnce(volatile void* addr, const void* expected, std::size_t size
             return false;
         const std::uint64_t remaining = deadline.RemainingNanos();
         if (remaining < 1000000ULL) {
-            // Sub-millisecond: spin at most 50us checking for a change,
+            // Sub-millisecond: spin at most 50us checking for a changed word,
             // then yield so the loop re-checks in ~100us slices.
             const std::uint64_t spinStart = NowNanos();
             if (size == 8) {
@@ -150,8 +152,8 @@ inline bool WaitOnce(volatile void* addr, const void* expected, std::size_t size
             continue;
         }
         std::uint64_t ms = remaining / 1000000ULL;
-        // For realtime waits, clamp wait slice to at most 100ms so forward wall-clock adjustments
-        // are detected promptly.
+        // For realtime waits, clamp wait slice to at most 100ms so forward/backward
+        // wall-clock adjustments are detected promptly.
         if (deadline.isRealtime && ms > 100)
             ms = 100;
         if (ms > 0xFFFFFFFEULL)
@@ -165,18 +167,8 @@ inline bool WaitOnce(volatile void* addr, const void* expected, std::size_t size
     }
 }
 
-inline bool WaitU64(volatile std::uint64_t* addr, std::uint64_t expected,
-                    Deadline deadline) noexcept {
-    return WaitOnce(addr, &expected, 8, deadline);
-}
-
-inline bool WaitU32(volatile std::uint32_t* addr, std::uint32_t expected,
-                    Deadline deadline) noexcept {
-    return WaitOnce(addr, &expected, 4, deadline);
-}
-
-#else  // Non-Windows fallback (hosted CI): polling with yield; correctness
-       // comes from the re-check loop, not the sleep precision.
+#else  // Non-Windows fallback (hosted CI): polling with yield; correctness comes
+       // from the re-check loop, not the sleep precision.
 
 inline std::uint64_t NowNanos() noexcept {
     struct timespec ts{};
@@ -233,21 +225,33 @@ inline bool WaitOnce(volatile void* addr, const void* expected, std::size_t size
     return true;
 }
 
+#endif  // _WIN32
+
+// Out-of-line Deadline members (see the struct above): both branches' clock
+// functions are declared by now.
+inline bool Deadline::IsExpired() const noexcept {
+    if (targetNanos == kInfinite)
+        return false;
+    return isRealtime ? (RealtimeNanos() >= targetNanos) : (NowNanos() >= targetNanos);
+}
+
+inline std::uint64_t Deadline::RemainingNanos() const noexcept {
+    if (targetNanos == kInfinite)
+        return kInfinite;
+    const std::uint64_t cur = isRealtime ? RealtimeNanos() : NowNanos();
+    return (cur >= targetNanos) ? 0 : (targetNanos - cur);
+}
+
 inline bool WaitU64(volatile std::uint64_t* addr, std::uint64_t expected,
                     Deadline deadline) noexcept {
-    (void)addr;
-    (void)expected;
     return WaitOnce(addr, &expected, 8, deadline);
 }
 
 inline bool WaitU32(volatile std::uint32_t* addr, std::uint32_t expected,
                     Deadline deadline) noexcept {
-    (void)addr;
-    (void)expected;
     return WaitOnce(addr, &expected, 4, deadline);
 }
-#endif
 
 }  // namespace FutexCore
 
-#endif
+#endif  // CORE_LIBS_PRX_LIBKERNEL_PTHREAD_INCLUDE_FUTEXCORE_HPP
