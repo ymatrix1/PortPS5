@@ -502,6 +502,42 @@ TEST_F(RecorderTest, SyncKeepsAnInFlightBatchWhoseFinishThrows) {
     EXPECT_TRUE(local.Idle());
 }
 
+// Companion to the test above (bean portps5-3maf): the drain that first reaches a retired-but-unpopped
+// front may be Reap, not Sync. Reap must not poll vkGetFenceStatus with the retired batch's null fence
+// (invalid use; lavapipe dereferences it) but pass the orphan to finish's entry guard and complete the
+// drain; a later Sync then drains the next batch normally. Against unfixed main the first Sync's throw
+// destroys the batch with the unwinding unique_ptr, its completion never runs, and the completion-count
+// assertion below fails.
+TEST_F(RecorderTest, ReapDrainsTheRetiredOrphanLeftByAThrowingSync) {
+    auto counting = device.GetContext();
+    realDeviceProc = counting.deviceProc;
+    counting.deviceProc = &FaultInjectingDeviceProc;
+    Recorder::Options options;
+    options.timelineSemaphores = device.Timeline();
+    options.tracker = &tracker;
+    Recorder local(counting, options);
+    int completionRuns = 0;
+    local.OnComplete([&] { ++completionRuns; });
+    local.Commands();
+    local.NotePendingWrite(0x400000, 16);
+    local.Submit();
+    ASSERT_EQ(local.Submissions(), 1u);
+    failFences = true;  // the batch's fence wait in finish() fails once
+    EXPECT_ANY_THROW(local.Sync()) << "the fence-wait failure surfaces from finish";
+    EXPECT_FALSE(local.Idle()) << "the failed batch must stay in flight";
+    EXPECT_TRUE(local.Reap()) << "Reap drains the retired orphan through finish's guard without polling a null fence";
+    EXPECT_TRUE(local.Idle());
+    EXPECT_EQ(local.CompletedSerial(), 1u);
+    EXPECT_EQ(completionRuns, 1) << "the completion ran exactly once, in the failed finish before its deferred throw";
+    // A normal batch after the orphan drains through Sync as usual.
+    local.Commands();
+    EXPECT_EQ(local.SubmitAndEpoch(), 2u);
+    local.Sync();
+    EXPECT_TRUE(local.Idle());
+    EXPECT_EQ(local.CompletedSerial(), 2u);
+    EXPECT_EQ(completionRuns, 1) << "the completion belongs to batch 1 only; batch 2 has none";
+}
+
 // Invariant (concurrency): many threads noting writes, submitting and syncing through the flush hook
 // never deadlock or lose a completion. Each completion must run exactly once.
 TEST_F(RecorderTest, ConcurrentRecordersAndHookReadersComplete) {

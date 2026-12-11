@@ -66,6 +66,13 @@ same pop-then-finish shape.
    popping: `publishPendingWrites` merges `open + inFlight + finishing`, and
    `~Finishing`'s republish still counts a batch that has not been popped
    yet (the old pop-first order hid this).
+5. `Reap`'s pre-check no longer polls a retired orphan's fence: a deferred
+   throw that escapes the caller's pop leaves a retired front whose handles
+   are null, and `vkGetFenceStatus` on a null handle is invalid use. `Reap`
+   passes a null-fence front straight to `finish`'s entry guard (the error
+   already surfaced at the throwing call), so the drain completes. **Local
+   falsification:** with the guard removed, the new test segfaults on this
+   machine's lavapipe — the first local repro of the flake's crash class.
 
 Regression test: `RecorderTest.SyncKeepsAnInFlightBatchWhoseFinishThrows`
 (`RecorderTests.cpp`) — `vkWaitForFences` fault-injected through the existing
@@ -158,8 +165,13 @@ for i in $(seq 1 20); do VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
    `SDL_UnloadObject` leads are not needed to explain the crash signature.
 2. ~~Decide PR scope~~ — hardening fix + falsifying regression test + docs,
    one PR. Bean criterion 1 was already checked via PR #100.
-3. Remaining: update the bean body (checkboxes + Summary of Changes),
-   `beans archive`, commit, push branch, open PR.
+3. Remaining: commit the Reap-drain fix + test, push branch, open PR
+   (bean body done: checkboxes ticked, Summary of Changes written, archived).
+4. Desktop-worker review (2026-12-11): F1 (Reap null-fence poll) confirmed
+   and fixed; F2 (idle-recovery `Check` throws inline) confirmed as
+   pre-existing behavior, not a regression — retry-per-call is the design
+   for that path; F3 (completion exceptions) not a hole: completions run
+   under try/catch in `finish` and never propagate.
 
 ## Summary of Changes
 
@@ -173,5 +185,7 @@ for i in $(seq 1 20); do VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
 - `core/libs/prx/libSceAgcDriver/tests/RecorderTests.cpp`:
   `FailingWaitForFences` fault injection +
   `RecorderTest.SyncKeepsAnInFlightBatchWhoseFinishThrows` (falsified
-  against unfixed main).
+  against unfixed main) +
+  `RecorderTest.ReapDrainsTheRetiredOrphanLeftByAThrowingSync` (falsified
+  against the fix without the `Reap` null-fence guard: segfaults on lavapipe).
 - `docs/QUEUE.md`, `docs/plans/portps5-3maf.md`: queue + this plan.

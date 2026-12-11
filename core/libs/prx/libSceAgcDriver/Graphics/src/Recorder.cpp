@@ -730,7 +730,11 @@ bool Recorder::Reap() {
     const auto status = context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus");
     bool popped = false;
     while (!inFlight.empty()) {
-        if (status(context.device, inFlight.front()->fence) != VK_SUCCESS) break;
+        // A retired orphan (a prior finish whose throw escaped its pop) has no fence left to poll:
+        // vkGetFenceStatus on a null handle is invalid use and can crash the driver. Pass it
+        // straight to finish's entry guard, which retires it (the error already surfaced at the
+        // throwing call) so the drain completes here (bean portps5-3maf).
+        if (inFlight.front()->fence != VK_NULL_HANDLE && status(context.device, inFlight.front()->fence) != VK_SUCCESS) break;
         bool retired = false;
         finish(inFlight.front(), false, retired);
         if (retired) {
