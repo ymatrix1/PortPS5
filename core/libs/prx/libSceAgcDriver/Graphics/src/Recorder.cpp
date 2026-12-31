@@ -145,6 +145,16 @@ Recorder::~Recorder() {
     }
     // Sync() completed every batch, so each unlocked timeline wait returns; wait until they left.
     while (unlockedWaiters.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+    // Sync() waited on the fences only, and a signaled fence does not prove the driver is done with the
+    // timeline of the same submission. Mesa's emulated timelines (lavapipe) signal the fence inside the
+    // driver submit and publish the timeline point afterwards, on the queue's submit thread; destroying the
+    // semaphore in between made that thread lock a freed mutex (bean portps5-3maf). Waiting on the timeline
+    // itself closes the window. A failed wait means the device is lost: nothing signals it any more.
+    try {
+        WaitSerial(submissions);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
+    }
     for (auto& [commands, fence] : spare) {
         context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
         context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);

@@ -274,6 +274,7 @@ Vendor crash SDKs (Nsight Aftermath, Radeon GPU Detective) are proprietary and a
 | A BDA load hits an unmapped range. | Reads the fault buffer (zeros) and records the fault. The fault is reported after the batch. A repeated fault at one site is fatal in verify runs. |
 | Descriptor heap exhausted. | LRU eviction. If every slot is still in flight, the batch is split and eviction retried. |
 | Waits make no progress for more than 30 s. | The watchdog flags a softlock and dumps the per-queue PM4 positions and the label table ([verification.md](verification.md) §3). |
+| A `Recorder` is destroyed right after its last batch's fence signaled. | `~Recorder` also waits on the timeline semaphore for the last submitted serial before destroying it. A signaled fence is not enough: Mesa's emulated timelines (`vk_queue_submit_final` in 24.3.4) signal the fence first and publish the timeline point afterwards on the queue's submit thread, which then locks a freed mutex (bean `portps5-3maf`). |
 | `VK_ERROR_DEVICE_LOST`. | Logs the last recorded serials and packet history (`PacketHistory`), then aborts. Planned: with `debug.gpu.breadcrumbs`, also the `VK_EXT_device_fault` report and the last completed draw (bean `portps5-636k`). |
 
 ## Tests

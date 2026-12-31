@@ -1,9 +1,10 @@
 // core/libs/prx/libSceAgcDriver/tests/CrashReporter.cpp
 //
-// Last-chance crash reporter for the lavapipe driver GoogleTests (bean portps5-3maf). agc_recorder_tests
-// segfaults intermittently on the hosted lavapipe runner only, in a different test each time, after
-// `[ RUN ]` and before `[ OK ]`; it never reproduces under gdb or locally, and Windows Error Reporting
-// LocalDumps writes nothing on the runner. GoogleTest has no SEH guard in this MinGW build
+// Last-chance crash reporter for the lavapipe driver GoogleTests. Written for bean portps5-3maf, where
+// agc_recorder_tests segfaulted intermittently on the hosted lavapipe runner, in a different test each time
+// (a driver submit thread used the Recorder's timeline semaphore after ~Recorder destroyed it), and kept
+// for the next driver-thread fault: Windows Error Reporting LocalDumps writes nothing on the runner.
+// GoogleTest has no SEH guard in this MinGW build
 // (GTEST_HAS_SEH is defined only for MSVC/Borland, gtest-port.h), so a fault on any thread, main or
 // driver worker, reaches this process-wide unhandled-exception filter, which:
 //   - prints the exception code, fault address, faulting and main thread ids at once (plain stderr writes,
@@ -13,8 +14,8 @@
 //     $CRASHDUMP_DIR (or the working directory);
 //   - waits for the helper at most HelperTimeoutMs, then chains to the previous filter, so the exit code
 //     and ctest's SEGFAULT verdict are unchanged.
-// Why a helper thread: module lookup, SymInitialize and MiniDumpWriteDump take the loader lock. The leading
-// hypothesis is a fault during vulkan-1.dll/lavapipe unload, where another thread can hold that lock in
+// Why a helper thread: module lookup, SymInitialize and MiniDumpWriteDump take the loader lock. A fault
+// can hit during vulkan-1.dll/lavapipe unload, where another thread can hold that lock in
 // FreeLibrary/DllMain while waiting on the faulting worker; doing the work inline would hang forever and
 // turn the SEGFAULT into a ctest Timeout. The bounded wait keeps the crash a crash (thread start itself
 // needs the loader lock for DLL_THREAD_ATTACH, so a wedged lock just yields the timeout line instead).

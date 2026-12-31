@@ -68,7 +68,10 @@ public:
      * @param context Device handles; the device, queue and pool must outlive the Recorder.
      */
     explicit Recorder(const Context& context) : Recorder(context, Options{}) {}
-    /** @brief Deactivates, syncs every batch, then frees the pooled command buffers and the timeline. */
+    /**
+     * @brief Deactivates, syncs every batch, waits for the timeline to reach the last submitted serial, then
+     * frees the pooled command buffers and the timeline.
+     */
     ~Recorder();
     Recorder(const Recorder&) = delete;
     Recorder& operator=(const Recorder&) = delete;
