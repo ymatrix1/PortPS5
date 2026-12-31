@@ -45,7 +45,7 @@ Lavapipe performance; other driver suites.
 
 How it was shown (local, Mesa 24.3.4, same pin as CI):
 
-- Random short sleeps around `vulkan_lvp.dll`'s synchronization imports (a legal preemption, no semantic change) crashed the unmodified tests in 12 of 12 runs, always on a driver worker thread, with every stack in `vk_sync_timeline_point_install` (identified by disassembly against the struct layout in the Mesa source).
+- Random short sleeps around `vulkan_lvp.dll`'s synchronization imports (a legal preemption, no semantic change) crashed the unmodified tests in 13 of 14 runs (the other one hit a 40 s limit without crashing), always on a driver worker thread, with every stack in `vk_sync_timeline_point_install` (identified by disassembly against the struct layout in the Mesa source).
 - With the fix, all 50 Recorder/HostImport tests pass under the same noise, with and without a guard-page heap in the driver.
 - That these are the CI crashes is inferred from the matching signature; no CI dump exists.
 
