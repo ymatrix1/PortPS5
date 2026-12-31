@@ -31,8 +31,35 @@ VKAPI_ATTR VkResult VKAPI_CALL FailingQueueSubmit(VkQueue, std::uint32_t, const 
     return VK_ERROR_DEVICE_LOST;
 }
 
+PFN_vkWaitSemaphoresKHR realWaitSemaphores = nullptr;
+PFN_vkDestroySemaphore realDestroySemaphore = nullptr;
+// Highest timeline value a successful vkWaitSemaphoresKHR returned for, and its value when the timeline died.
+std::atomic<std::uint64_t> waitedTimelineValue{0};
+std::atomic<std::uint64_t> waitedValueAtDestroy{0};
+
+// Forwards to the real wait and remembers the value the caller now knows was reached.
+VKAPI_ATTR VkResult VKAPI_CALL RecordingWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, std::uint64_t timeout) {
+    const auto result = realWaitSemaphores(device, info, timeout);
+    if (result == VK_SUCCESS && info->pValues[0] > waitedTimelineValue.load()) waitedTimelineValue = info->pValues[0];
+    return result;
+}
+
+// Records what had been waited for at the moment of destruction, then really destroys the semaphore.
+VKAPI_ATTR void VKAPI_CALL RecordingDestroySemaphore(VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks* allocator) {
+    waitedValueAtDestroy = waitedTimelineValue.load();
+    realDestroySemaphore(device, semaphore, allocator);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FaultInjectingDeviceProc(VkDevice device, const char* name) {
     if (failQueueSubmit.load() && std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&FailingQueueSubmit);
+    if (std::strcmp(name, "vkWaitSemaphoresKHR") == 0) {
+        realWaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphoresKHR>(realDeviceProc(device, name));
+        return reinterpret_cast<PFN_vkVoidFunction>(&RecordingWaitSemaphores);
+    }
+    if (std::strcmp(name, "vkDestroySemaphore") == 0) {
+        realDestroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(realDeviceProc(device, name));
+        return reinterpret_cast<PFN_vkVoidFunction>(&RecordingDestroySemaphore);
+    }
     if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
         realPipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(realDeviceProc(device, name));
         return reinterpret_cast<PFN_vkVoidFunction>(&CountingPipelineBarrier);
@@ -387,6 +414,36 @@ TEST_F(RecorderTest, TeardownSyncsAndDeactivates) {
     EXPECT_EQ(Recorder::Active(), nullptr);
     EXPECT_FALSE(Recorder::SnapshotWriteOverlaps(0x110000, 8));
     EXPECT_EQ(Recorder::WriteGeneration(), 0u);
+}
+
+// Regression (bean portps5-3maf, the intermittent lavapipe segfault). A signaled batch fence does not prove
+// that the driver is done with the timeline semaphore of the same submission: Mesa's emulated timelines
+// publish the timeline point on the queue's submit thread after the fence was signaled, so destroying the
+// timeline on the fence alone let that thread lock a freed mutex.
+// Invariant: ~Recorder destroys the timeline only after a wait on the timeline itself reached the last
+// submitted serial. The call order is checked, not the crash (that needs a preemption inside the driver), so
+// this fails deterministically without the wait, on any device: Sync() alone only waits for fences.
+TEST_F(RecorderTest, TeardownWaitsForTheTimelineBeforeDestroyingIt) {
+    if (!device.Timeline()) GTEST_SKIP() << "device has no timeline semaphores";
+    auto recording = device.GetContext();
+    realDeviceProc = recording.deviceProc;
+    recording.deviceProc = &FaultInjectingDeviceProc;
+    Recorder::Options options;
+    options.timelineSemaphores = true;
+    waitedTimelineValue = 0;
+    waitedValueAtDestroy = 0;
+    {
+        Recorder local(recording, options);
+        ASSERT_TRUE(local.HasTimeline());
+        local.Commands();
+        local.Submit();
+        local.Commands();
+        local.Submit();
+        local.Sync();
+        ASSERT_TRUE(local.Idle());
+        ASSERT_EQ(local.Submissions(), 2u);
+    }
+    EXPECT_EQ(waitedValueAtDestroy.load(), 2u) << "the timeline died while the driver could still be signaling it";
 }
 
 // Review finding (PR #49, gitar): a failing vkQueueSubmit must not leak the batch accounting.
